@@ -35,8 +35,16 @@ class Take:
     label: str
     position: int
     locked: bool
-    # prop_id -> (entry state, exit state); a missing prop is absent from frame
+    # prop_id -> (entry state, exit state); a missing prop is absent from frame.
+    # When trial trimming is on, the web layer fills this with the states
+    # derived from frame segments instead of the manually registered pair.
     presence: dict[int, tuple[str, str]] = field(default_factory=dict)
+    # Trial-trim metadata; ignored by the solver. `trim` is None when the take
+    # has never been configured, otherwise {"enabled", "start", "end"}.
+    # `segments` maps prop_id -> [(start_frame, end_frame, state), ...] using
+    # half-open [start, end) frame ranges of the ORIGINAL material.
+    trim: Optional[dict] = None
+    segments: dict[int, list[tuple[int, int, str]]] = field(default_factory=dict)
 
 
 @dataclass

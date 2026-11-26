@@ -47,6 +47,82 @@
     </form>
   </details>
 {% endmacro %}
+
+{% macro trim_editor(take, props) %}
+  <details class="editor trim-editor">
+    <summary>按帧号试裁</summary>
+    <form method="post" action="{{ url_for('edit_trim', take_id=take.id) }}">
+      <div class="editor-body">
+        <label class="trim-switch">
+          <input type="checkbox" name="trim_enabled"
+                 {% if take.trim and take.trim.enabled %}checked{% endif %}>
+          启用试裁（不勾选则沿用原入镜 / 离镜记录）
+        </label>
+        <div class="trim-range">
+          <span class="muted small">保留帧段（含起帧、不含止帧）</span>
+          <div class="inline-form">
+            <label>起帧
+              <input name="trim_start" type="number" min="0" step="1"
+                     value="{{ take.trim.start if take.trim else '' }}"
+                     placeholder="如 100">
+            </label>
+            <span class="arrow">→</span>
+            <label>止帧
+              <input name="trim_end" type="number" min="0" step="1"
+                     value="{{ take.trim.end if take.trim else '' }}"
+                     placeholder="如 300">
+            </label>
+          </div>
+        </div>
+        <p class="muted small trim-hint">
+          场记按原素材登记每件道具「状态不变的可见帧段」，同一道具的帧段互不重叠；
+          区间含起帧、不含止帧。启用试裁后，每件道具取保留范围内最早 / 最晚可见帧的
+          状态作为入镜 / 离镜状态，全被裁掉的道具按未出镜处理。
+        </p>
+        {% for prop in props %}
+          <div class="seg-block" data-prop-id="{{ prop.id }}">
+            <div class="seg-head">
+              <b>{{ prop.name }}</b>
+              <span class="muted small">可选状态：{{ prop.states|join(' / ') }}</span>
+              <button type="button" class="ghost add-seg">＋ 添加帧段</button>
+            </div>
+            <div class="seg-rows">
+              {% for seg in take.segments.get(prop.id, []) %}
+                <div class="seg-row">
+                  <label>起帧 <input name="seg_{{ prop.id }}_start" type="number" min="0" step="1" value="{{ seg.start }}"></label>
+                  <span class="arrow">→</span>
+                  <label>止帧 <input name="seg_{{ prop.id }}_end" type="number" min="0" step="1" value="{{ seg.end }}"></label>
+                  <label>状态
+                    <select name="seg_{{ prop.id }}_state">
+                      {% for state in prop.states %}
+                        <option value="{{ state }}" {% if seg.state == state %}selected{% endif %}>{{ state }}</option>
+                      {% endfor %}
+                    </select>
+                  </label>
+                  <button type="button" class="danger remove-seg">删除</button>
+                </div>
+              {% endfor %}
+            </div>
+            <template class="seg-template">
+              <div class="seg-row">
+                <label>起帧 <input name="seg_{{ prop.id }}_start" type="number" min="0" step="1"></label>
+                <span class="arrow">→</span>
+                <label>止帧 <input name="seg_{{ prop.id }}_end" type="number" min="0" step="1"></label>
+                <label>状态
+                  <select name="seg_{{ prop.id }}_state">
+                    {% for state in prop.states %}<option value="{{ state }}">{{ state }}</option>{% endfor %}
+                  </select>
+                </label>
+                <button type="button" class="danger remove-seg">删除</button>
+              </div>
+            </template>
+          </div>
+        {% endfor %}
+        <button class="primary" type="submit">保存试裁</button>
+      </div>
+    </form>
+  </details>
+{% endmacro %}
 <!doctype html>
 <html lang="zh-CN">
 <head>
@@ -173,6 +249,9 @@
                   {% if take.locked %}
                     <span class="badge locked">锁定</span>
                   {% endif %}
+                  {% if take.trim and take.trim.enabled %}
+                    <span class="badge trim-badge">试裁 [{{ take.trim.start }}, {{ take.trim.end }})</span>
+                  {% endif %}
                   {% if take.selected and report.valid %}
                     <span class="badge selected">本版</span>
                   {% endif %}
@@ -182,6 +261,11 @@
                     <span class="badge not-viable">不可用</span>
                   {% endif %}
                 </div>
+                {% if take.trim and take.trim.cut_prop_names %}
+                  <div class="cut-note muted small">
+                    试裁后未出镜：{{ take.trim.cut_prop_names|join('、') }}
+                  </div>
+                {% endif %}
               </div>
               <div class="pairs">
                 {% if take.pairs %}
@@ -211,6 +295,7 @@
             </div>
             <div class="take-editor-wrap">
               {{ take_editor(take, props, url_for('edit_take', take_id=take.id)) }}
+              {{ trim_editor(take, props) }}
             </div>
           </div>
         {% endfor %}
@@ -265,5 +350,6 @@
     </div>
   </section>
 </main>
+<script src="{{ url_for('static', filename='trim.js') }}"></script>
 </body>
 </html>

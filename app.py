@@ -22,6 +22,13 @@ from flask import (
 )
 
 from continuity import Model, Prop, Shot, Take, analyze
+from trimming import (
+    Segment,
+    cut_prop_ids,
+    derive_presence,
+    parse_segments,
+    parse_trim,
+)
 
 DATABASE_PATH = os.environ.get("DATABASE_PATH", os.path.join("instance", "film.db"))
 MAX_PROPS = 3
@@ -43,7 +50,10 @@ CREATE TABLE IF NOT EXISTS takes (
     shot_id INTEGER NOT NULL REFERENCES shots(id) ON DELETE CASCADE,
     label TEXT NOT NULL,
     position INTEGER NOT NULL,
-    locked INTEGER NOT NULL DEFAULT 0
+    locked INTEGER NOT NULL DEFAULT 0,
+    trim_enabled INTEGER NOT NULL DEFAULT 0,
+    trim_start INTEGER,
+    trim_end INTEGER
 );
 CREATE TABLE IF NOT EXISTS take_props (
     take_id INTEGER NOT NULL REFERENCES takes(id) ON DELETE CASCADE,
@@ -52,7 +62,28 @@ CREATE TABLE IF NOT EXISTS take_props (
     exit_state TEXT NOT NULL,
     PRIMARY KEY (take_id, prop_id)
 );
+-- Visible frame segments of the ORIGINAL material, per prop. Half-open
+-- [start_frame, end_frame) ranges with one constant state; rows of one prop
+-- never overlap. Kept independently of the trim range so pulling the range
+-- back restores earlier annotations.
+CREATE TABLE IF NOT EXISTS take_prop_segments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    take_id INTEGER NOT NULL REFERENCES takes(id) ON DELETE CASCADE,
+    prop_id INTEGER NOT NULL REFERENCES props(id) ON DELETE CASCADE,
+    start_frame INTEGER NOT NULL,
+    end_frame INTEGER NOT NULL,
+    state TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_segments_take
+    ON take_prop_segments (take_id, prop_id, start_frame);
 """
+
+# Columns added after the initial release, applied idempotently to old files.
+MIGRATIONS = (
+    "ALTER TABLE takes ADD COLUMN trim_enabled INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE takes ADD COLUMN trim_start INTEGER",
+    "ALTER TABLE takes ADD COLUMN trim_end INTEGER",
+)
 
 DEMO_PROP = ("杯子", ["满", "半", "空"])
 DEMO_SHOTS = ["开场：桌面", "空镜：窗外", "特写：收回杯子"]
@@ -116,6 +147,13 @@ def create_app(test_config: dict | None = None) -> Flask:
         conn = sqlite3.connect(db_path())
         try:
             conn.executescript(SCHEMA)
+            existing = {
+                row[1] for row in conn.execute("PRAGMA table_info(takes)").fetchall()
+            }
+            for statement in MIGRATIONS:
+                column = statement.split("ADD COLUMN")[1].split()[0]
+                if column not in existing:
+                    conn.execute(statement)
             conn.commit()
         finally:
             conn.close()
@@ -134,7 +172,8 @@ def create_app(test_config: dict | None = None) -> Flask:
         shots: list[Shot] = []
         for shot_row in shot_rows:
             take_rows = conn.execute(
-                "SELECT id, label, position, locked FROM takes "
+                "SELECT id, label, position, locked, trim_enabled, "
+                "trim_start, trim_end FROM takes "
                 "WHERE shot_id = ? ORDER BY position, id",
                 (shot_row["id"],),
             ).fetchall()
@@ -145,10 +184,40 @@ def create_app(test_config: dict | None = None) -> Flask:
                     "WHERE take_id = ?",
                     (take_row["id"],),
                 ).fetchall()
-                presence = {
+                manual_presence = {
                     row["prop_id"]: (row["entry_state"], row["exit_state"])
                     for row in presence_rows
                 }
+                segment_rows = conn.execute(
+                    "SELECT prop_id, start_frame, end_frame, state "
+                    "FROM take_prop_segments WHERE take_id = ? "
+                    "ORDER BY prop_id, start_frame, id",
+                    (take_row["id"],),
+                ).fetchall()
+                segments_by_prop: dict[int, list[Segment]] = {}
+                for row in segment_rows:
+                    segments_by_prop.setdefault(row["prop_id"], []).append(
+                        Segment(
+                            start=row["start_frame"],
+                            end=row["end_frame"],
+                            state=row["state"],
+                        )
+                    )
+                trim = None
+                if take_row["trim_enabled"]:
+                    trim = {
+                        "enabled": True,
+                        "start": take_row["trim_start"],
+                        "end": take_row["trim_end"],
+                    }
+                    # Trial trimming overrides the manually registered pair
+                    # with the states derived from the surviving frames; a prop
+                    # fully cut away simply disappears from the dict.
+                    presence = derive_presence(
+                        segments_by_prop, trim["start"], trim["end"]
+                    )
+                else:
+                    presence = manual_presence
                 takes.append(
                     Take(
                         id=take_row["id"],
@@ -156,6 +225,14 @@ def create_app(test_config: dict | None = None) -> Flask:
                         position=take_row["position"],
                         locked=bool(take_row["locked"]),
                         presence=presence,
+                        trim=trim,
+                        segments={
+                            prop_id: [
+                                (segment.start, segment.end, segment.state)
+                                for segment in segments
+                            ]
+                            for prop_id, segments in segments_by_prop.items()
+                        },
                     )
                 )
             shots.append(
@@ -222,6 +299,27 @@ def create_app(test_config: dict | None = None) -> Flask:
                     if prop.id in take.presence
                 ]
                 take_status = status["take_status"][take.id]
+                trim_view = None
+                if take.trim:
+                    cut_ids = cut_prop_ids(
+                        {
+                            prop_id: [Segment(*row) for row in rows]
+                            for prop_id, rows in take.segments.items()
+                        },
+                        take.trim["start"],
+                        take.trim["end"],
+                    )
+                    trim_view = {
+                        "enabled": True,
+                        "start": take.trim["start"],
+                        "end": take.trim["end"],
+                        "cut_prop_ids": cut_ids,
+                        "cut_prop_names": [
+                            prop.name
+                            for prop in model.props
+                            if prop.id in cut_ids
+                        ],
+                    }
                 takes_view.append(
                     {
                         "id": take.id,
@@ -231,6 +329,14 @@ def create_app(test_config: dict | None = None) -> Flask:
                         "presence_by_prop": dict(take.presence),
                         "viable": take_status["viable"],
                         "selected": take_status["selected"],
+                        "trim": trim_view,
+                        "segments": {
+                            prop_id: [
+                                {"start": row[0], "end": row[1], "state": row[2]}
+                                for row in rows
+                            ]
+                            for prop_id, rows in take.segments.items()
+                        },
                     }
                 )
             shots_view.append(
@@ -385,6 +491,42 @@ def create_app(test_config: dict | None = None) -> Flask:
             flash(f"已为「{shot.title}」添加素材「{label}」。", "ok")
         return redirect(url_for("index"))
 
+    class RejectedByLock(Exception):
+        """Raised inside a trim/edit transaction when a locked take's change
+        would turn a previously solvable film unsolvable."""
+
+    def replace_segments(
+        conn, take_id: int, parsed: dict[int, list[Segment]]
+    ) -> None:
+        conn.execute(
+            "DELETE FROM take_prop_segments WHERE take_id = ?", (take_id,)
+        )
+        for prop_id, segments in parsed.items():
+            for segment in segments:
+                conn.execute(
+                    "INSERT INTO take_prop_segments "
+                    "(take_id, prop_id, start_frame, end_frame, state) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (take_id, prop_id, segment.start, segment.end, segment.state),
+                )
+
+    def enforce_locked_continuity(conn, take: Take) -> None:
+        """Reject a change to a locked take when it breaks a solvable film.
+
+        Checked against the full in-transaction data. When the film was already
+        unsolvable before the edit the change is allowed (it may be a repair);
+        otherwise an unsolvable result rolls the whole transaction back.
+        """
+        if not take.locked:
+            return
+        report = analyze(load_model(conn))
+        if not report["valid"]:
+            raise RejectedByLock(
+                "改动会让原本有解的全片变得无解（接不上："
+                + (report["reason"] or "道具入镜状态与上次离镜状态不一致")
+                + "），已保留原标注、裁切和候选。"
+            )
+
     @app.post("/takes/<int:take_id>/edit")
     def edit_take(take_id: int):
         conn = get_db()
@@ -399,13 +541,116 @@ def create_app(test_config: dict | None = None) -> Flask:
         label = (request.form.get("label") or "").strip() or take.label
         try:
             pairs = form_presence(props, request.form)
-            with transaction() as tx:
-                tx.execute("UPDATE takes SET label = ? WHERE id = ?", (label, take_id))
-                write_presence(tx, take_id, pairs)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "UPDATE takes SET label = ? WHERE id = ?", (label, take_id)
+                )
+                write_presence(conn, take_id, pairs)
+                enforce_locked_continuity(
+                    conn,
+                    next(
+                        t
+                        for shot in load_model(conn).shots
+                        for t in shot.takes
+                        if t.id == take_id
+                    ),
+                )
+            except RejectedByLock as exc:
+                conn.execute("ROLLBACK")
+                flash(str(exc), "error")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            else:
+                conn.execute("COMMIT")
+                flash(f"已更新素材「{label}」。", "ok")
         except ValueError as exc:
             flash(str(exc), "error")
+        return redirect(url_for("index"))
+
+    @app.post("/takes/<int:take_id>/trim")
+    def edit_trim(take_id: int):
+        conn = get_db()
+        model = load_model(conn)
+        take = next(
+            (t for shot in model.shots for t in shot.takes if t.id == take_id), None
+        )
+        if take is None:
+            flash("条次不存在。", "error")
+            return redirect(url_for("index"))
+
+        enabled = request.form.get("trim_enabled") == "on"
+        try:
+            parsed = {
+                prop.id: parse_segments(request.form, prop) for prop in model.props
+            }
+            trim_start = trim_end = None
+            if enabled:
+                trim_start, trim_end = parse_trim(
+                    request.form.get("trim_start", ""),
+                    request.form.get("trim_end", ""),
+                )
+        except ValueError as exc:
+            flash(str(exc), "error")
+            return redirect(url_for("index"))
+
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            # Segments are the original-material annotation and are always
+            # saved, so widening the kept range later restores earlier states.
+            replace_segments(conn, take_id, parsed)
+            conn.execute(
+                "UPDATE takes SET trim_enabled = ?, trim_start = ?, trim_end = ? "
+                "WHERE id = ?",
+                (1 if enabled else 0, trim_start, trim_end, take_id),
+            )
+            updated = next(
+                t
+                for shot in load_model(conn).shots
+                for t in shot.takes
+                if t.id == take_id
+            )
+            enforce_locked_continuity(conn, updated)
+        except RejectedByLock as exc:
+            conn.execute("ROLLBACK")
+            flash(str(exc), "error")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
         else:
-            flash(f"已更新素材「{label}」。", "ok")
+            conn.execute("COMMIT")
+            if enabled:
+                cut = cut_prop_ids(
+                    {
+                        prop_id: [Segment(*row) for row in rows]
+                        for prop_id, rows in updated.segments.items()
+                    },
+                    trim_start,
+                    trim_end,
+                )
+                if cut:
+                    names = "、".join(
+                        prop.name
+                        for prop in model.props
+                        if prop.id in cut
+                    )
+                    flash(
+                        f"已按帧号试裁素材「{updated.label}」：{names} 在保留范围内"
+                        "没有可见帧，按未出镜处理；全片选片与候选已更新。",
+                        "ok",
+                    )
+                else:
+                    flash(
+                        f"已按帧号试裁素材「{updated.label}」，全片选片与候选已更新。",
+                        "ok",
+                    )
+            else:
+                flash(
+                    f"已停用素材「{updated.label}」的试裁，沿用原入离镜记录；"
+                    "帧段标注仍保留，可随时重新启用。",
+                    "ok",
+                )
         return redirect(url_for("index"))
 
     @app.post("/takes/<int:take_id>/delete")
